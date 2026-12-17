@@ -214,6 +214,55 @@ class PublisherTest(unittest.TestCase):
             self.assertEqual(self.git('rev-parse', f"{member['merge']}:{row['path']}"), row['blob'])
             before = member['merge']
 
+    def test_land_audit_marks_name_remote_accepts_and_hold_them_under_the_stop(self):
+        # (Phase C C1a, round 2: the checker comes from this runner's trusted batch verdict file, never from the row)
+        env = 'e' * 40
+        for row in self.rows:
+            vid = f"b{row['pr']}-{row['head'][:12]}"
+            row['queue_row'] = f"{vid}\t{row['head']}\t3\turl\ttime\tsuccess\tbatch #{row['pr']}\tbatch"
+            verdict = dict(verdict='accepted', problem=f"known{row['pr']}")
+            if row['pr'] == 2:
+                verdict.update(checker='remote', env_commit=env)
+            if row['pr'] != 3:
+                (self.root / 'batch' / vid).mkdir(parents=True)
+                (self.root / 'batch' / vid / 'verdict.json').write_text(json.dumps(verdict))
+        marks = writer.land_audit_marks(self.root, self.rows)
+        self.assertEqual(marks, {2: env, 3: None})
+        self.assertFalse(writer.land_stopped(self.root, self.repo, self.main))
+        read = lambda members: self.read(members)
+        for scratch in ('s1', 's2'):
+            (self.root / scratch).mkdir()
+        plan, rows = writer.prepare(self.repo, self.github, self.tips, self.rows, read, lambda row: True, {},
+                                    self.root / 's1', audit=(marks, False))
+        self.assertEqual([row['pr'] for row in rows], [1, 2, 3])
+        messages = [self.git('show', '-s', '--format=%B', member['merge']) for member in plan['members']]
+        self.assertNotIn('Land-audit:', messages[0])
+        self.assertIn(f'Land-audit: leanfast proofs/known2.lean {env}', messages[1])
+        # (round 3: not known on this runner (no verdict file): taken as the server's accept, named with no main, so it
+        # is audited all the same; held under the stop)
+        self.assertEqual(messages[2].strip().splitlines()[-1], 'Land-audit: leanfast proofs/known3.lean')
+        returned = []
+        plan, rows = writer.prepare(self.repo, self.github, self.tips, self.rows, read, lambda row: True, {},
+                                    self.root / 's2', returned, audit=(marks, True), hold_root=self.root)
+        self.assertEqual([row['pr'] for row in rows], [1])
+        self.assertEqual(sorted(row['pr'] for row in returned), [2, 3])
+        # (round 4: held under the stop, they are marked as tools/merger_loop.sh marks a review verdict_one.sh held
+        # (done/landhold.<pr>.<head>), so a handover keeps their place (tools/merger_order.sh) and the census lists
+        # their heads for the stock check at once; the row landed is not marked)
+        held = sorted(p.name for p in (self.root / 'done').glob('landhold.*'))
+        self.assertEqual(held, sorted(f"landhold.{row['pr']}.{row['head']}" for row in self.rows if row['pr'] in (2, 3)))
+        source = (TOOLS / 'writer_publish.py').read_text()
+        self.assertIn('self.validated_inputs, audit, root)', source)
+        self.assertTrue(all('Land-audit:' not in self.git('show', '-s', '--format=%B', member['merge'])
+                            for member in plan['members']))
+        self.git('switch', '-q', '--detach', self.main)
+        (self.repo / '.github').mkdir(exist_ok=True)
+        (self.repo / '.github/land-audit-stop').write_text('stop\n')
+        self.git('add', '.github/land-audit-stop')
+        self.git('commit', '-qm', 'stop')
+        self.assertTrue(writer.land_stopped(self.root, self.repo, self.git('rev-parse', 'HEAD')))
+        self.git('switch', '-q', 'main')
+
     def test_growing_group_reuses_only_positive_checks_for_identical_inputs(self):
         validated = set()
 
@@ -239,6 +288,48 @@ class PublisherTest(unittest.TestCase):
             self.assertEqual(selected(self.rows), [1, 2, 3])
             self.assertEqual(checks.call_count, 8)
 
+    def test_private_transfer_survives_loss_of_source_and_still_needs_live_evidence(self):
+        self.setup_handoff()
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        tips = {**self.tips, writer.OWNER: None}
+        # No writes to the remote, including when a freshly read revision moved.
+        with patch.object(writer, 'fetch_refs', side_effect=AssertionError('unexpected network')):
+            self.assertEqual(writer.checkout_inputs(cold, tips, self.rows, self.root), self.rows)
+        self.assertFalse((cold / '.git/objects/info/alternates').exists())
+        self.assertFalse(list(self.root.glob('review-pack-*')))
+        self.assertEqual(writer.git(cold, 'for-each-ref', '--format=%(refname)', 'refs/heads'), 'refs/heads/main')
+        self.repo.rename(self.root / 'offline')
+        for r in self.rows:
+            self.assertEqual(writer.git(cold, '--no-lazy-fetch', 'rev-parse', r['head'] + ':' + r['path']), r['blob'])
+            self.assertEqual(writer.git(cold, '--no-lazy-fetch', 'cat-file', '-t', r['blob']), 'blob')
+        self.assertFalse(writer.publication_guard.eligible_chain(self.github, self.main,
+            [writer.Revision(r['pr'], r['head']) for r in self.rows], lambda m: self.read(m, missing=2), set()))
+
+    def test_mixed_slots_only_request_missing_inputs(self):
+        self.setup_handoff()
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        slot = self.root / 'base_2'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), slot)
+        writer.fetch_refs(slot, ['refs/pull/2/head'])
+        self.repo.rename(self.root / 'unrelated')
+        (self.root / 'base_1').symlink_to(self.root / 'unrelated')
+        tips = {**self.tips, writer.OWNER: None}
+        with patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as remote:
+            self.assertEqual(writer.checkout_inputs(cold, tips, self.rows, self.root), self.rows)
+            remote.assert_called_once_with(cold, ['refs/pull/1/head', 'refs/pull/3/head'])
+
+    def test_private_transfer_failure_uses_original_remote_path(self):
+        self.setup_handoff()
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        with patch.object(writer, 'import_review_objects', side_effect=OSError('busy')), \
+                patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as remote:
+            self.assertEqual(writer.checkout_inputs(cold, self.tips, self.rows, self.root), self.rows)
+            self.assertEqual(remote.call_count, 1)
+        self.assertEqual(writer.import_review_objects(cold, self.root, {'../bad'}), set())
+
     def test_fetches_only_missing_commits_and_keeps_exact_heads(self):
         self.setup_handoff()
         cold = self.root / 'cold'
@@ -252,6 +343,24 @@ class PublisherTest(unittest.TestCase):
             self.git('push', '-q', '--force', 'origin', f"{self.rows[0]['head']}:refs/pull/3/head")
             self.assertEqual(writer.checkout_inputs(cold, self.tips, self.rows), self.rows[:2])
             self.assertEqual(fetch.call_count, 2)
+
+    def test_one_vanished_pull_ref_does_not_split_the_remaining_fetch(self):
+        self.setup_handoff()
+        rows = []
+        refs = []
+        for pr in range(10, 42):
+            head = self.git('commit-tree', f'{self.main}^{{tree}}', '-p', self.main, '-m', f'PR {pr}')
+            rows.append(dict(pr=pr, head=head, checked_base=self.main))
+            if pr != 10:
+                refs.append(f'{head}:refs/pull/{pr}/head')
+        self.git('push', '-q', 'origin', *refs)
+        cold = self.root / 'cold'
+        writer.git(self.root, 'clone', '-q', '--depth=1', '--single-branch', self.remote.as_uri(), cold)
+        with patch.object(writer, 'fetch_refs', wraps=writer.fetch_refs) as fetch:
+            self.assertEqual(writer.checkout_inputs(cold, self.tips, rows), rows[1:])
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(set(fetch.call_args_list[0].args[1]) - set(fetch.call_args_list[1].args[1]),
+                         {'refs/pull/10/head'})
 
     def test_interrupted_checkout_releases_its_index_and_can_retry(self):
         private, _, _ = self.setup_handoff()
@@ -459,6 +568,31 @@ exec "$@"
         # A new predecessor appearing at the final locked check cannot reuse evidence for an older head.
         self.assertFalse(writer.writer_turn_clear([WriterTurn(0, '', '52.1', self.rows[2]['head'])],
                                                   12, self.rows[1]['path'], lookup))
+
+    def test_live_batch_verdict_releases_other_problems_before_the_exact_file_is_known(self):
+        _, order, _ = self.setup_handoff()
+        lease = order / '0001.lock'
+        lease.write_text(json.dumps(dict(verdict='accepted', problem='mo-first')))
+        Path(str(lease) + '.row').write_text('51.1\n')
+        (self.root / 'review-rows' / '51.1').write_text(f"51\t{'a'*40}\t1\turl\ttime\tsuccess\tlegacy\n")
+        turns = writer.writer_blockers(self.root, order, [])
+        others = [dict(pr=n, head=f'{n:040x}', path=f'proofs/other-{n}.lean') for n in range(1, 64)]
+        siblings = [dict(pr=64+i, head='b'*40, path=f'{folder}/mo-first.lean')
+                    for i, folder in enumerate(('proofs', 'statements', 'reductions'))]
+        trace = []
+        selected, _, blocked, _ = writer.scan_candidates(others+siblings, 100, turns, set(), trace=trace)
+        self.assertEqual((selected, blocked), (others, 3))
+        self.assertTrue(all(r['before'] and not r['after'] for r in trace[:63]))
+        writer.writer_paths.refresh(self.github, turns, others, {}, lambda *_: self.fail('unnecessary GitHub read'))
+        # Re-read live leases just as the final publication does. A different
+        # or unreadable acceptance cannot inherit the earlier worker's scope.
+        lease.write_text('{"verdict":"accepted","problem":')
+        turns = writer.writer_blockers(self.root, order, [])
+        self.assertFalse(any(writer.writer_turn_clear(turns, r['pr'], r['path']) for r in others))
+        Path(str(lease) + '.path').write_text('proofs/mo-first.lean\n')
+        turns = writer.writer_blockers(self.root, order, [])
+        self.assertFalse(writer.writer_turn_clear(turns, 100, siblings[0]['path']))
+        self.assertTrue(writer.writer_turn_clear(turns, 100, siblings[1]['path']))
 
     def test_absence_needs_the_requested_repository_commit_and_an_explicit_path_response(self):
         head, path = self.rows[0]['head'], self.rows[1]['path']
